@@ -7,36 +7,37 @@ import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.util.Log;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
-import okhttp3.Call;
-import okhttp3.Callback;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.Response;
-import okhttp3.ResponseBody;
-import okhttp3.ConnectionPool;
-
 /**
- * OkHttp を使用したバックグラウンドダウンロードの実装。
+ * HttpURLConnection を使用したバックグラウンドダウンロードの実装。
  * DownloadManager ベースの BackgroundDownload と同じインターフェースを提供しますが、
- * OkHttp を HTTP 通信に使用することで、進捗追跡やリクエストヘッダーの制御が可能です。
+ * HttpURLConnection を HTTP 通信に使用することで、進捗追跡やリクエストヘッダーの制御が可能です。
+ *
+ * 旧 OkHttp 版と同一の公開インターフェース（クラス名・メソッド名）を維持しているため、
+ * C# 側の呼び出しコードは変更不要。OkHttp 依存を外すことで、Meta Horizon の
+ * セキュリティ脆弱性審査で okhttp3 内部クラスが指摘される問題を回避する。
+ * HTTPS のホスト名検証・証明書検証は Android 標準のデフォルトに任せる
+ * （カスタム HostnameVerifier / TrustManager は一切設定しない）。
  */
 public class BackgroundDownloadOkHttp {
 
     private static final String TAG = "BackgroundDownloadOkHttpJava";
 
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
     // ステータス定数（DownloadManager のセマンティクスに準拠）
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
 
     /** ダウンロードが進行中 */
     private static final int STATUS_RUNNING = 0;
@@ -45,18 +46,24 @@ public class BackgroundDownloadOkHttp {
     /** ダウンロードが失敗 */
     private static final int STATUS_FAILED  = -1;
 
-    // -------------------------------------------------------------------------
-    // 静的共有状態
-    // -------------------------------------------------------------------------
+    /** 接続・読み取りタイムアウト（ミリ秒） */
+    private static final int TIMEOUT_MS = 30_000;
+    /** リダイレクト追跡の最大回数 */
+    private static final int MAX_REDIRECTS = 10;
 
-    /** 全ダウンロードで共有する OkHttpClient */
-    private static final OkHttpClient client = new OkHttpClient.Builder()
-            .retryOnConnectionFailure(true)
-            .connectionPool(new ConnectionPool(20, 10, TimeUnit.MINUTES))
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .build();
+    // ————————————————————————————————————
+    // 静的共有状態
+    // ————————————————————————————————————
+
+    /**
+     * ダウンロード実行用スレッドプール（旧 OkHttp ディスパッチャ相当）。
+     * 同時実行数を制限し、大量のダウンロード要求でスレッドが無制限に増えないようにする。
+     */
+    private static final ExecutorService executor = Executors.newFixedThreadPool(8, r -> {
+        Thread t = new Thread(r, "BackgroundDownload");
+        t.setDaemon(true);
+        return t;
+    });
 
     /**
      * アクティブ／完了済みのダウンロードを ID をキーとして保持するインメモリレジストリ。
@@ -67,9 +74,9 @@ public class BackgroundDownloadOkHttp {
     /** 次に発行するダウンロード ID */
     private static long nextId = 1;
 
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
     // インスタンス状態
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
 
     /** ダウンロード元 URL */
     private final Uri downloadUri;
@@ -95,17 +102,19 @@ public class BackgroundDownloadOkHttp {
     private volatile int status = STATUS_RUNNING;
     /** エラー内容（失敗時のみ非 null） */
     private volatile String error = null;
+    /** キャンセルが要求されたか */
+    private volatile boolean cancelled = false;
 
-    /** キャンセル用に保持する進行中の OkHttp Call */
-    private volatile Call activeCall = null;
+    /** キャンセル用に保持する進行中の HttpURLConnection */
+    private volatile HttpURLConnection activeConnection = null;
 
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
     // 完了コールバック
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
 
     /**
      * ダウンロード完了を C# レイヤーへ通知するコールバック。
-     * OkHttp のディスパッチャスレッドから呼び出されます。
+     * ダウンロード実行スレッドから呼び出されます。
      */
     private static volatile CompletionReceiver.Callback completionCallback = null;
 
@@ -119,9 +128,9 @@ public class BackgroundDownloadOkHttp {
         completionCallback = callback;
     }
 
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
     // ファクトリメソッド
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
 
     /**
      * 指定 URL のリソースを destUri へ保存する新しいダウンロードを作成します。
@@ -146,7 +155,7 @@ public class BackgroundDownloadOkHttp {
      * <p><b>注意:</b> registry はインメモリの {@link HashMap} であるため、
      * プロセスが再起動されると内容は失われます。
      * その場合、このメソッドは常に {@code null} を返します。
-     * DownloadManager ベースの実装とは異なり、OkHttp 版は
+     * DownloadManager ベースの実装とは異なり、本実装は
      * プロセスをまたいだダウンロードの復元をサポートしていません。
      * C# 側の LoadDownloads/SaveDownloads は互換性のために存在しますが、
      * プロセス再起動後の復元には機能しません。</p>
@@ -161,9 +170,9 @@ public class BackgroundDownloadOkHttp {
         }
     }
 
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
     // コンストラクタ
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
 
     private BackgroundDownloadOkHttp(long id, Uri url, Uri dest) {
         this.id             = id;
@@ -171,9 +180,9 @@ public class BackgroundDownloadOkHttp {
         this.destinationUri = dest;
     }
 
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
     // 設定（start() 呼び出し前に行うこと）
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
 
     /**
      * モバイルデータ接続でのダウンロードを許可するか設定します。
@@ -197,16 +206,16 @@ public class BackgroundDownloadOkHttp {
      * ダウンロードリクエストに付与するカスタム HTTP ヘッダーを追加します。
      * 同じ名前で複数回呼び出した場合、最後の値が使われます。
      *
-     * @param name  HTTP ヘッダー名（例: {@code "Authorization"}）
+     * @param name  HTTP ヘッダー名（例: {@code "Authorization"})
      * @param value HTTP ヘッダー値
      */
     public void addRequestHeader(String name, String value) {
         requestHeaders.put(name, value);
     }
 
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
     // ライフサイクル
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
 
     /**
      * バックグラウンドスレッドでダウンロードリクエストをエンキューします。
@@ -218,14 +227,6 @@ public class BackgroundDownloadOkHttp {
     public long start(Context context) {
         downloadedSoFar.set(0);
 
-        Request.Builder builder = new Request.Builder().url(downloadUri.toString());
-        for (Map.Entry<String, String> entry : requestHeaders.entrySet()) {
-            builder.header(entry.getKey(), entry.getValue());
-        }
-        Request request = builder.build();
-
-        activeCall = client.newCall(request);
-
         final File destFile;
         try {
             // Uri.getPath() は一部の Android バージョンで file:// URI に対し null を返すことがある。
@@ -236,131 +237,165 @@ public class BackgroundDownloadOkHttp {
             }
             destFile = new File(destPath);
         } catch (Exception e) {
-            error  = "Invalid destination URI: " + e.getMessage();
-            status = STATUS_FAILED;
-            Log.e(TAG, "Failed to resolve destination path before enqueue. id=" + id + ", destinationUri=" + destinationUri, e);
-            notifyCompletion();
+            fail("Invalid destination URI: " + e.getMessage(), e);
             return id;
         }
 
         // ネットワークポリシーを確認してからリクエストをエンキューする
         String policyError = checkNetworkPolicy(context);
         if (policyError != null) {
-            error  = policyError;
-            status = STATUS_FAILED;
-            Log.e(TAG, "Network policy check failed. id=" + id + ", reason=" + policyError);
-            notifyCompletion();
+            fail(policyError, null);
             return id;
         }
 
-        activeCall.enqueue(new Callback() {
+        executor.execute(() -> download(destFile));
+        return id;
+    }
 
-            /** ネットワーク障害時のコールバック */
-            @Override
-            public void onFailure(Call call, IOException e) {
-                if (!call.isCanceled()) {
-                    error  = e.getMessage() != null ? e.getMessage() : "Network failure";
-                    status = STATUS_FAILED;
-                    Log.e(TAG, "Download failed. id=" + id + ", error=" + error, e);
-                    notifyCompletion();
-                }
+    /**
+     * ダウンロード本体。バックグラウンドスレッドで実行されます。
+     * HTTPレスポンス受信・ファイル書き込み・サイズ照合を行い、
+     * ネットワーク障害時は失敗ステータスへ遷移します。
+     *
+     * @param destFile 保存先ファイル
+     */
+    private void download(File destFile) {
+        HttpURLConnection connection = null;
+        try {
+            connection = openWithRedirects(downloadUri.toString());
+            activeConnection = connection;
+
+            int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) {
+                fail("HTTP error: " + code, null);
+                return;
             }
 
-            /** HTTPレスポンス受信時のコールバック */
-            @Override
-            public void onResponse(Call call, Response response) throws IOException {
-                if (!response.isSuccessful()) {
-                    error  = "HTTP error: " + response.code();
-                    status = STATUS_FAILED;
-                    Log.e(TAG, "HTTP error. id=" + id + ", code=" + response.code());
-                    response.close();
-                    notifyCompletion();
-                    return;
+            // 合計サイズを保存（不明な場合は -1）
+            long total = connection.getContentLengthLong();
+            totalBytes.set(total);
+
+            // 親ディレクトリが存在しなければ作成する
+            File parent = destFile.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
+                fail("Failed to create parent directory: " + parent.getAbsolutePath(), null);
+                return;
+            }
+
+            try (InputStream in = connection.getInputStream();
+                 FileOutputStream fos = new FileOutputStream(destFile);
+                 BufferedOutputStream out = new BufferedOutputStream(fos, 131072)) {
+
+                byte[] buffer = new byte[131072];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    if (cancelled) {
+                        throw new IOException("Aborted");
+                    }
+                    out.write(buffer, 0, read);
+                    downloadedSoFar.addAndGet(read);
                 }
+                // ストリームが close される前にディスクへ確実にフラッシュする
+                out.flush();
+                fos.getFD().sync();
+            }
 
-                boolean writeSuccess = false;
-                long total = -1;
-                try (ResponseBody body = response.body()) {
-                    if (body == null) {
-                        error  = "Response body is null";
-                        status = STATUS_FAILED;
-                        Log.e(TAG, "Response body is null. id=" + id);
-                        notifyCompletion();
-                        return;
-                    }
-
-                    // 合計サイズを保存（不明な場合は -1）
-                    total = body.contentLength();
-                    totalBytes.set(total);
-
-                    // 親ディレクトリが存在しなければ作成する
-                    File parent = destFile.getParentFile();
-                    if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
-                        error  = "Failed to create parent directory: " + parent.getAbsolutePath();
-                        status = STATUS_FAILED;
-                        Log.e(TAG, "Failed to create parent directory. id=" + id + ", dir=" + parent.getAbsolutePath());
-                        notifyCompletion();
-                        return;
-                    }
-
-                    try (InputStream in = body.byteStream();
-                         FileOutputStream fos = new FileOutputStream(destFile);
-                         BufferedOutputStream out = new BufferedOutputStream(fos, 131072)) {
-
-                        byte[] buffer = new byte[131072];
-                        int read;
-
-                        while ((read = in.read(buffer)) != -1) {
-                            out.write(buffer, 0, read);
-                            downloadedSoFar.addAndGet(read);
-                        }
-
-                        // ストリームが close される前にディスクへ確実にフラッシュする
-                        out.flush();
-                        fos.getFD().sync();
-
-                        writeSuccess = true;
-                    }
-                } catch (IOException e) {
-                    error  = e.getMessage() != null ? e.getMessage() : "File write error";
-                    status = STATUS_FAILED;
-                    Log.e(TAG, "File write failed. id=" + id + ", path=" + destFile.getAbsolutePath(), e);
-                }
-
-                if (writeSuccess) {
-                    // コンテンツ長が判明している場合は書き込みバイト数と照合する
-                    long written = downloadedSoFar.get();
-
-                    if (total > 0) {
-                        if (written != total) {
-                            error  = "Size mismatch: expected=" + total + " actual=" + written;
-                            status = STATUS_FAILED;
-                            Log.e(TAG, "Size mismatch. id=" + id + ", expected=" + total + ", got=" + written);
-                            destFile.delete();
-                        } else {
-                            status = STATUS_SUCCESS;
-                            Log.d(TAG, "Download succeeded. id=" + id + ", path=" + destFile.getAbsolutePath());
-                        }
-                    } else {
-                        if (written <= 0) {
-                            error  = "Downloaded zero bytes";
-                            status = STATUS_FAILED;
-                            destFile.delete();
-                        } else {
-                            status = STATUS_SUCCESS;
-                            Log.d(TAG, "Download succeeded (unknown size). id=" + id + ", written=" + written);
-                        }
-                    }
-                } else {
+            // コンテンツ長が判明している場合は書き込みバイト数と照合する
+            long written = downloadedSoFar.get();
+            if (total > 0) {
+                if (written != total) {
                     // 失敗時は中途半端なファイルを削除する
                     destFile.delete();
+                    fail("Size mismatch: expected=" + total + " actual=" + written, null);
+                    return;
                 }
-
-                notifyCompletion();
+            } else if (written <= 0) {
+                // 失敗時は中途半端なファイルを削除する
+                destFile.delete();
+                fail("Downloaded zero bytes", null);
+                return;
             }
-        });
 
-        return id;
+            status = STATUS_SUCCESS;
+            Log.d(TAG, "Download succeeded. id=" + id + ", path=" + destFile.getAbsolutePath());
+            notifyCompletion();
+        } catch (IOException e) {
+            // 失敗時は中途半端なファイルを削除する
+            destFile.delete();
+            if (!cancelled) {
+                fail(e.getMessage() != null ? e.getMessage() : "Network failure", e);
+            }
+        } finally {
+            activeConnection = null;
+            // 成功時は disconnect() せず、Keep-Alive 接続をプールへ返して再利用させる。
+            // 失敗・キャンセル時のみ切断する。
+            if (connection != null && status != STATUS_SUCCESS) {
+                connection.disconnect();
+            }
+        }
+    }
+
+    /**
+     * リダイレクトを手動で追跡しながら接続を開く。
+     * HttpURLConnection の自動リダイレクトは同一プロトコル間のみのため、
+     * http→https 等のケースも扱えるよう手動で処理する（旧 OkHttp の挙動に合わせる）。
+     * Authorization ヘッダーは別ホストへのリダイレクト時に引き継がない。
+     *
+     * @param urlString ダウンロード元 URL
+     * @return リダイレクト追跡後の接続
+     * @throws IOException 接続またはリダイレクト処理に失敗した場合
+     */
+    private HttpURLConnection openWithRedirects(String urlString) throws IOException {
+        String currentUrl = urlString;
+        for (int i = 0; i <= MAX_REDIRECTS; i++) {
+            URL url = new URL(currentUrl);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(TIMEOUT_MS);
+            conn.setReadTimeout(TIMEOUT_MS);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("GET");
+
+            boolean sameHost = url.getHost().equalsIgnoreCase(new URL(urlString).getHost());
+            for (Map.Entry<String, String> entry : requestHeaders.entrySet()) {
+                if (!sameHost && "Authorization".equalsIgnoreCase(entry.getKey())) {
+                    continue;
+                }
+                conn.setRequestProperty(entry.getKey(), entry.getValue());
+            }
+
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_MOVED_PERM
+                    || code == HttpURLConnection.HTTP_MOVED_TEMP
+                    || code == HttpURLConnection.HTTP_SEE_OTHER
+                    || code == 307 || code == 308) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location == null || location.isEmpty()) {
+                    throw new IOException("Redirect without Location header. code=" + code);
+                }
+                currentUrl = new URL(url, location).toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("Too many redirects");
+    }
+
+    /**
+     * ダウンロードを失敗状態にし、完了コールバックへ通知します。
+     *
+     * @param message エラー内容
+     * @param cause   原因となった例外（なければ {@code null}）
+     */
+    private void fail(String message, Exception cause) {
+        error  = message;
+        status = STATUS_FAILED;
+        if (cause != null) {
+            Log.e(TAG, "Download failed. id=" + id + ", error=" + message, cause);
+        } else {
+            Log.e(TAG, "Download failed. id=" + id + ", error=" + message);
+        }
+        notifyCompletion();
     }
 
     /**
@@ -383,7 +418,7 @@ public class BackgroundDownloadOkHttp {
      * 現在のアクティブなネットワークが {@link #allowMetered} / {@link #allowRoaming}
      * のポリシーを満たしているか確認します。
      *
-     * <p>DownloadManager と同等のネットワーク制約を OkHttp でも実現するために使用します。
+     * <p>DownloadManager と同等のネットワーク制約を HttpURLConnection でも実現するために使用します。
      * ポリシー違反の場合は人間が読めるエラー文字列を返し、問題なければ {@code null} を返します。</p>
      *
      * @param context ネットワーク状態の取得に使用する Android コンテキスト
@@ -432,11 +467,12 @@ public class BackgroundDownloadOkHttp {
      */
     public void remove() {
         if (status == STATUS_RUNNING) {
+            cancelled = true;
             error  = "Aborted";
             status = STATUS_FAILED;
-            Call call = activeCall;
-            if (call != null) {
-                call.cancel();
+            HttpURLConnection conn = activeConnection;
+            if (conn != null) {
+                conn.disconnect();
             }
         }
         synchronized (registry) {
@@ -444,9 +480,9 @@ public class BackgroundDownloadOkHttp {
         }
     }
 
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
     // ステータス照会
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
 
     /**
      * ダウンロードが完了しているか確認します。
@@ -494,9 +530,9 @@ public class BackgroundDownloadOkHttp {
         return downloadedSoFar.get();
     }
 
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
     // アクセサ
-    // -------------------------------------------------------------------------
+    // ————————————————————————————————————
 
     /**
      * 元のダウンロード URL を文字列で返します。
@@ -526,4 +562,3 @@ public class BackgroundDownloadOkHttp {
         return error;
     }
 }
-
