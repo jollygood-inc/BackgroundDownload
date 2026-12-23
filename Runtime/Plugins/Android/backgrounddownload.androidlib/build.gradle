@@ -10,8 +10,3 @@ android {
     }
 }
 
-dependencies {
-    // OkHttp for background downloading
-    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
-}
-
